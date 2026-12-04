@@ -1,0 +1,39 @@
+name: APK analysis
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install APK analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apktool unzip
+          curl --fail --location --retry 3 https://github.com/skylot/jadx/releases/download/v1.5.1/jadx-1.5.1.zip -o /tmp/jadx.zip
+          unzip -q /tmp/jadx.zip -d /tmp/jadx
+          chmod +x /tmp/jadx/bin/jadx
+          apktool --version
+          /tmp/jadx/bin/jadx --version
+      - name: Check inputs
+        run: |
+          for name in B561_Launcher WT_CarLauncher WT_NewLauncher; do
+            test -s "inputs/$name.apk" || { echo "::error::Missing inputs/$name.apk"; exit 1; }
+          done
+      - name: Decode APKs
+        run: |
+          mkdir -p decoded
+          for name in B561_Launcher WT_CarLauncher WT_NewLauncher; do
+            apktool d -f "inputs/$name.apk" -o "decoded/$name"
+          done
+      - name: Baseline rebuild (unsigned)
+        run: |
+          mkdir -p output
+          apktool b decoded/B561_Launcher -o output/B561-baseline-unsigned.apk
+          echo "Baseline rebuild succeeded. This is not a modified or installable release."
