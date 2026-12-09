@@ -1,0 +1,2 @@
+plugins { id 'com.android.application' version '8.7.3' }
+android { namespace 'az.cars020.usb'; compileSdk 35; defaultConfig { applicationId 'az.cars020.usb'; minSdk 23; targetSdk 28; versionCode 1; versionName '1.0-test' } }
