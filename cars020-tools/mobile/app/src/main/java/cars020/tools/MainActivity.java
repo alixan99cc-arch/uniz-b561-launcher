@@ -20,7 +20,7 @@ public final class MainActivity extends Activity {
     UsbManager usb;
     TextView log;
     ScrollView scroll;
-    Button adb, fastboot;
+    Button adb, fastboot, install, reboot;
     boolean busy;
     final BroadcastReceiver receiver = new BroadcastReceiver() {
         public void onReceive(Context c, Intent i) {
@@ -47,6 +47,18 @@ public final class MainActivity extends Activity {
         adb = new Button(this); adb.setText("ADB · Model və Android versiyası");
         fastboot = new Button(this); fastboot.setText("Fastboot · Məhsul və protokol");
         box.addView(adb); box.addView(fastboot);
+        install = new Button(this); install.setText("ADB · APK quraşdır");
+        reboot = new Button(this); reboot.setText("ADB · Yenidən başlat");
+        box.addView(install); box.addView(reboot);
+        install.setOnClickListener(v -> {
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("application/vnd.android.package-archive")
+                .addCategory(Intent.CATEGORY_OPENABLE);
+            try { startActivityForResult(picker, 20); }
+            catch (ActivityNotFoundException e) { say("Fayl seçici tapılmadı."); }
+        });
+        reboot.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Yenidən başlat")
+            .setMessage("Qoşulu multimedia cihazı yenidən başladılacaq.")
+            .setNegativeButton("Geri",null).setPositiveButton("Başlat",(dialog,which)->run(false,null,true)).show());
         scroll = new ScrollView(this);
         log = new TextView(this); log.setTextColor(Color.WHITE); log.setTextIsSelectable(true);
         scroll.addView(log); box.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -58,7 +70,16 @@ public final class MainActivity extends Activity {
     void say(String s) {
         runOnUiThread(() -> { if (!isDestroyed()) { log.append(s+"\n"); scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN)); } });
     }
-    void run(boolean fb) {
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request,result,data);
+        if(request!=20 || result!=RESULT_OK || data==null || data.getData()==null) return;
+        final android.net.Uri apk=data.getData();
+        new AlertDialog.Builder(this).setTitle("APK quraşdır")
+            .setMessage("Seçilmiş APK qoşulu multimedia cihazına quraşdırılacaq.")
+            .setNegativeButton("Geri",null).setPositiveButton("Quraşdır",(dialog,which)->run(false,apk,false)).show();
+    }
+    void run(boolean fb) { run(fb,null,false); }
+    void run(boolean fb, android.net.Uri apk, boolean restart) {
         if (busy) return;
         UsbDevice selected = null; UsbInterface iface = null;
         for (UsbDevice d : usb.getDeviceList().values()) {
@@ -77,7 +98,7 @@ public final class MainActivity extends Activity {
             return;
         }
         final UsbDevice d=selected; final UsbInterface f=iface;
-        busy=true; adb.setEnabled(false); fastboot.setEnabled(false);
+        busy=true; adb.setEnabled(false); fastboot.setEnabled(false); install.setEnabled(false); reboot.setEnabled(false);
         new Thread(() -> {
             try (Link link = new Link(usb,d,f)) {
                 if (fb) {
@@ -86,13 +107,49 @@ public final class MainActivity extends Activity {
                 } else {
                     Session session = new Session(link);
                     session.connect(key());
-                    say("Model: "+session.property("ro.product.model",1));
-                    say("Android: "+session.property("ro.build.version.release",2));
-                    say("Build: "+session.property("ro.build.display.id",3));
+                    if(apk!=null) installApk(session,apk);
+                    else if(restart) {
+                        session.open("reboot:",1);
+                        say("Yenidən başlatma sorğusu qəbul edildi.");
+                    } else {
+                        say("Model: "+session.property("ro.product.model",1));
+                        say("Android: "+session.property("ro.build.version.release",2));
+                        say("Build: "+session.property("ro.build.display.id",3));
+                    }
                 }
             } catch (Exception e) { say("Xəta: "+e.getMessage()); }
-            finally { runOnUiThread(() -> { busy=false; adb.setEnabled(true); fastboot.setEnabled(true); }); }
+            finally { runOnUiThread(() -> { busy=false; adb.setEnabled(true); fastboot.setEnabled(true); install.setEnabled(true); reboot.setEnabled(true); }); }
         }, "cars020-usb").start();
+    }
+    void installApk(Session session, android.net.Uri uri) throws Exception {
+        File cache=File.createTempFile("cars020-", ".apk", getCacheDir());
+        try {
+            try(InputStream in=getContentResolver().openInputStream(uri); OutputStream out=new FileOutputStream(cache)){
+                if(in==null) throw new IOException("APK faylı oxunmadı.");
+                byte[] buffer=new byte[32768]; long length=0;
+                for(int n;(n=in.read(buffer))!=-1;){
+                    length+=n;
+                    if(length>256L*1024*1024) throw new IOException("APK 256 MB limitini keçir.");
+                    out.write(buffer,0,n);
+                }
+            }
+            try(java.util.zip.ZipFile zip=new java.util.zip.ZipFile(cache)){
+                if(zip.getEntry("AndroidManifest.xml")==null) throw new IOException("APK manifesti tapılmadı.");
+            }
+            String destination="/data/local/tmp/cars020-"+UUID.randomUUID()+".apk";
+            say("APK USB ilə ötürülür.");
+            session.push(cache,destination,1);
+            try {
+                say("Android paket meneceri ilə quraşdırılır.");
+                String result=session.shell("pm install -r "+destination,2,120000);
+                if(!java.util.Arrays.asList(result.split("\\r?\\n")).contains("Success"))
+                    throw new IOException("Quraşdırma uğursuz oldu: "+result);
+                say("APK quraşdırıldı.");
+            } finally {
+                try { session.shell("rm -f "+destination,3,8000); }
+                catch(IOException e) { say("Müvəqqəti APK faylı silinmədi."); }
+            }
+        } finally { cache.delete(); }
     }
     KeyPair key() throws Exception {
         android.content.SharedPreferences preferences = getSharedPreferences("adb_identity",MODE_PRIVATE);
@@ -178,6 +235,7 @@ public final class MainActivity extends Activity {
     }
     final class Session {
         final Link link;
+        int maxPayload=4096;
         Session(Link link){this.link=link;}
         int command(String s){ return ByteBuffer.wrap(bytes(s)).order(ByteOrder.LITTLE_ENDIAN).getInt(); }
         int checksum(byte[] data){ int sum=0; for(byte b:data) sum+=b&255; return sum; }
@@ -210,22 +268,69 @@ public final class MainActivity extends Activity {
                     p=read(60000);
                 }
             }
-            if(p.command!=command("CNXN")) throw new IOException("ADB əlaqəsi təsdiqlənmədi.");
+            if(p.command!=command("CNXN") || p.b<=0) throw new IOException("ADB əlaqəsi təsdiqlənmədi.");
+            maxPayload=Math.min(4096,p.b);
+        }
+        int open(String service,int id) throws IOException {
+            send("OPEN",id,0,bytes(service+"\0"));
+            Packet p=read(5000);
+            if(p.command!=command("OKAY") || p.b!=id || p.a==0) throw new IOException("ADB xidməti açılmadı.");
+            return p.a;
+        }
+        void writeStream(int id,int remote,byte[] payload) throws IOException {
+            for(int offset=0;offset<payload.length;){
+                int end=Math.min(offset+maxPayload,payload.length);
+                send("WRTE",id,remote,Arrays.copyOfRange(payload,offset,end));
+                Packet p=read(8000);
+                if(p.command!=command("OKAY") || p.a!=remote || p.b!=id) throw new IOException("ADB ötürmə təsdiqi gəlmədi.");
+                offset=end;
+            }
+        }
+        byte[] record(String type,int value,byte[] data) {
+            return le(8+data.length).putInt(command(type)).putInt(value).put(data).array();
+        }
+        void push(File apk,String destination,int id) throws IOException {
+            int remote=open("sync:",id);
+            try {
+                byte[] name=bytes(destination+",0644");
+                writeStream(id,remote,record("SEND",name.length,name));
+                try(InputStream file=new FileInputStream(apk)){
+                    byte[] buffer=new byte[16384];
+                    for(int n;(n=file.read(buffer))!=-1;)
+                        writeStream(id,remote,record("DATA",n,Arrays.copyOf(buffer,n)));
+                }
+                writeStream(id,remote,record("DONE",(int)(System.currentTimeMillis()/1000),new byte[0]));
+                ByteArrayOutputStream result=new ByteArrayOutputStream();
+                for(int i=0;i<16 && result.size()<8;i++){
+                    Packet p=read(8000);
+                    if(p.command!=command("WRTE") || p.a!=remote || p.b!=id) throw new IOException("ADB sync cavabı yanlışdır.");
+                    result.write(p.data);
+                    send("OKAY",id,remote,new byte[0]);
+                }
+                byte[] status=result.toByteArray();
+                if(status.length<8 || ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getInt()!=command("OKAY"))
+                    throw new IOException("ADB faylı qəbul etmədi.");
+            } finally {
+                send("CLSE",id,remote,new byte[0]);
+                Packet closed=read(8000);
+                if(closed.command!=command("CLSE") || closed.b!=id) throw new IOException("ADB sync bağlanmadı.");
+            }
         }
         String property(String name,int id) throws IOException {
-            send("OPEN",id,0,bytes("shell:getprop "+name+"\0"));
-            Packet p=read(5000);
-            if(p.command!=command("OKAY") || p.b!=id || p.a==0) throw new IOException("ADB shell açılmadı.");
-            int remote=p.a;
+            String value=shell("getprop "+name,id,5000);
+            if(value.isEmpty()) throw new IOException("ADB boş cavab qaytardı: "+name);
+            return value;
+        }
+        String shell(String arguments,int id,int timeout) throws IOException {
+            int remote=open("shell:"+arguments,id);
+            Packet p;
             ByteArrayOutputStream result=new ByteArrayOutputStream();
             for(int i=0;i<64;i++){
-                p=read(5000);
+                p=read(timeout);
                 if(p.a!=remote || p.b!=id) throw new IOException("ADB stream identifikatoru yanlışdır.");
                 if(p.command==command("CLSE")){
                     send("CLSE",id,remote,new byte[0]);
-                    String value=string(result.toByteArray()).trim();
-                    if(value.isEmpty()) throw new IOException("ADB boş cavab qaytardı: "+name);
-                    return value;
+                    return string(result.toByteArray()).trim();
                 }
                 if(p.command!=command("WRTE")) throw new IOException("Gözlənilməyən ADB cavabı.");
                 result.write(p.data);
